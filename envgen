@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""
+Environment Generator v3 - separate Linux/Windows credentials.
+
+Config example:
+{
+  "name": "prod",
+  "jumpbox": {"ip": "10.0.0.1"},
+  "auth": {
+    "linux": {"user": "admin", "password_env": "PROD_SSH_PASS"},
+    "windows": {"user": "DOMAIN\\\\Admin", "password_env": "PROD_WINRM_PASS"}
+  },
+  "hosts": [...]
+}
+
+Usage:
+  export PROD_SSH_PASS="linux-pass"
+  export PROD_WINRM_PASS="windows-pass"
+  ./envgen config.json
+"""
+
+import json
+import os
+import sys
+import argparse
+import subprocess
+import shutil
+from pathlib import Path
+from datetime import datetime
+
+SCRIPT_DIR = Path(__file__).parent.absolute()
+OUTPUT_DIR = SCRIPT_DIR / "generated"
+
+
+def generate_wrapper_script(config):
+    """Generate bash wrapper with separate jumpbox/Linux/Windows auth."""
+    env_name = config["name"]
+    jumpbox = config["jumpbox"]
+    auth = config.get("auth", {})
+
+    jumpbox_auth = auth.get("jumpbox", {})
+    linux_auth = auth.get("linux", {})
+    windows_auth = auth.get("windows", {})
+
+    jump_user = jumpbox_auth.get("user", "admin")
+    jump_pass_env = jumpbox_auth.get("password_env", f"{env_name.upper()}_JUMP_PASS")
+
+    linux_user = linux_auth.get("user", "admin")
+    linux_pass_env = linux_auth.get("password_env", f"{env_name.upper()}_SSH_PASS")
+
+    win_user = windows_auth.get("user", "Administrator")
+    win_pass_env = windows_auth.get("password_env", f"{env_name.upper()}_WINRM_PASS")
+
+    script = f'''#!/bin/bash
+# Auto-generated wrapper for: {env_name}
+# Generated: {datetime.now().isoformat()}
+#
+# Usage:
+#   export {jump_pass_env}="jumpbox-password"
+#   export {linux_pass_env}="linux-password"
+#   export {win_pass_env}="windows-password"
+#   ./{env_name} --list
+#   ./{env_name} <host>
+#   ./{env_name} <host> "command"
+
+set -o pipefail
+
+ENV_NAME="{env_name}"
+JUMPBOX="{jumpbox['ip']}"
+JUMPBOX_PORT="{jumpbox.get('port', 22)}"
+
+# Jumpbox credentials
+JUMP_USER="{jump_user}"
+JUMP_PASS_ENV="{jump_pass_env}"
+
+# Linux (SSH) credentials
+LINUX_USER="{linux_user}"
+LINUX_PASS_ENV="{linux_pass_env}"
+
+# Windows (WinRM) credentials
+WIN_USER="{win_user}"
+WIN_PASS_ENV="{win_pass_env}"
+
+# Host definitions
+declare -A HOSTS
+declare -A HOST_OS
+'''
+
+    for h in config["hosts"]:
+        script += f'HOSTS[{h["name"]}]="{h["ip"]}"\n'
+        script += f'HOST_OS[{h["name"]}]="{h["os"]}"\n'
+
+    # WinRM ports
+    script += "\ndeclare -A WINRM_PORTS\n"
+    for h in config["hosts"]:
+        if h.get("os") == "windows":
+            script += f'WINRM_PORTS[{h["name"]}]="{h.get("winrm_port", 5985)}"\n'
+
+    script += '''
+# Colors
+RED='\\033[0;31m'
+GREEN='\\033[0;32m'
+YELLOW='\\033[1;33m'
+NC='\\033[0m'
+
+# Get Jumpbox password
+get_jump_pass() {
+    if [[ -n "${!JUMP_PASS_ENV:-}" ]]; then
+        echo "${!JUMP_PASS_ENV}"
+    else
+        read -sp "[$ENV_NAME] Jumpbox password for $JUMP_USER: " PASS >&2
+        echo "" >&2
+        echo "$PASS"
+    fi
+}
+
+# Get Linux password
+get_linux_pass() {
+    if [[ -n "${!LINUX_PASS_ENV:-}" ]]; then
+        echo "${!LINUX_PASS_ENV}"
+    else
+        read -sp "[$ENV_NAME] Linux password for $LINUX_USER: " PASS >&2
+        echo "" >&2
+        echo "$PASS"
+    fi
+}
+
+# Get Windows password
+get_win_pass() {
+    if [[ -n "${!WIN_PASS_ENV:-}" ]]; then
+        echo "${!WIN_PASS_ENV}"
+    else
+        read -sp "[$ENV_NAME] Windows password for $WIN_USER: " PASS >&2
+        echo "" >&2
+        echo "$PASS"
+    fi
+}
+
+# SSH to Linux host (through jumpbox)
+ssh_linux() {
+    local HOST_IP="$1"
+    shift
+    local CMD="$*"
+
+    local JUMP_PASS=$(get_jump_pass)
+    local LINUX_PASS=$(get_linux_pass)
+    local SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=30"
+    local PROXY_CMD="sshpass -p '$JUMP_PASS' ssh $SSH_OPTS -p $JUMPBOX_PORT -W $HOST_IP:22 $JUMP_USER@$JUMPBOX"
+
+    if [[ -z "$CMD" ]]; then
+        # Interactive session
+        sshpass -p "$LINUX_PASS" ssh $SSH_OPTS -t -t -o "ProxyCommand=$PROXY_CMD" $LINUX_USER@$HOST_IP
+    else
+        # Execute command
+        sshpass -p "$LINUX_PASS" ssh $SSH_OPTS -o "ProxyCommand=$PROXY_CMD" $LINUX_USER@$HOST_IP "$CMD"
+    fi
+}
+
+# SSH to jumpbox directly
+ssh_jump() {
+    local CMD="$*"
+    local PASS=$(get_jump_pass)
+    local SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+
+    if [[ -z "$CMD" ]]; then
+        sshpass -p "$PASS" ssh $SSH_OPTS -t -t -p $JUMPBOX_PORT $JUMP_USER@$JUMPBOX
+    else
+        sshpass -p "$PASS" ssh $SSH_OPTS -p $JUMPBOX_PORT $JUMP_USER@$JUMPBOX "$CMD"
+    fi
+}
+
+# Create WinRM tunnel for Windows host
+winrm_tunnel() {
+    local HOST="$1"
+    local HOST_IP="${HOSTS[$HOST]}"
+    local WINRM_PORT="${WINRM_PORTS[$HOST]:-5985}"
+    local LOCAL_PORT="${2:-$WINRM_PORT}"
+
+    local PASS=$(get_jump_pass)
+    local SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+
+    echo -e "${GREEN}[WinRM Tunnel]${NC} $HOST ($HOST_IP)"
+    echo -e "  Local:  localhost:$LOCAL_PORT"
+    echo -e "  Remote: $HOST_IP:$WINRM_PORT"
+    echo ""
+    echo -e "${YELLOW}Connect with:${NC}"
+    echo "  PowerShell:"
+    echo "    \\$cred = Get-Credential  # user: $WIN_USER"
+    echo "    Enter-PSSession -ComputerName localhost -Port $LOCAL_PORT -Credential \\$cred"
+    echo ""
+    echo "  Evil-WinRM:"
+    echo "    evil-winrm -i localhost -P $LOCAL_PORT -u '$WIN_USER' -p '<password>'"
+    echo ""
+    echo "  Python (pywinrm):"
+    echo "    import winrm"
+    echo "    s = winrm.Session('http://localhost:$LOCAL_PORT/wsman',"
+    echo "                      auth=('$WIN_USER', '<password>'), transport='ntlm')"
+    echo "    r = s.run_cmd('hostname')"
+    echo ""
+    echo -e "${GREEN}Tunnel active. Press Ctrl+C to close.${NC}"
+    echo ""
+
+    sshpass -p "$PASS" ssh $SSH_OPTS -N -L $LOCAL_PORT:$HOST_IP:$WINRM_PORT -p $JUMPBOX_PORT $JUMP_USER@$JUMPBOX
+}
+
+# Execute command on Windows via WinRM (requires pywinrm)
+winrm_exec() {
+    local HOST="$1"
+    shift
+    local CMD="$*"
+    local HOST_IP="${HOSTS[$HOST]}"
+    local WINRM_PORT="${WINRM_PORTS[$HOST]:-5985}"
+    local LOCAL_PORT=$((WINRM_PORT + RANDOM % 1000))
+
+    # Start tunnel in background
+    local JUMP_PASS=$(get_jump_pass)
+    local SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+
+    sshpass -p "$JUMP_PASS" ssh $SSH_OPTS -f -N -L $LOCAL_PORT:$HOST_IP:$WINRM_PORT -p $JUMPBOX_PORT $JUMP_USER@$JUMPBOX
+    local TUNNEL_PID=$!
+
+    sleep 2
+
+    # Execute via pywinrm
+    export _WINPASS=$(get_win_pass)
+
+    python3 << PYEOF
+import winrm
+import sys
+import os
+
+try:
+    s = winrm.Session('http://localhost:$LOCAL_PORT/wsman',
+                      auth=('$WIN_USER', os.environ.get('_WINPASS', '')), transport='ntlm')
+    r = s.run_cmd('$CMD')
+    print(r.std_out.decode('utf-8', errors='ignore'))
+    if r.std_err:
+        print(r.std_err.decode('utf-8', errors='ignore'), file=sys.stderr)
+    sys.exit(r.status_code)
+except Exception as e:
+    print(f'WinRM error: {e}', file=sys.stderr)
+    sys.exit(1)
+PYEOF
+    local EXIT_CODE=$?
+
+    # Cleanup tunnel
+    pkill -f "ssh.*-L $LOCAL_PORT:$HOST_IP" 2>/dev/null
+
+    return $EXIT_CODE
+}
+
+# List all hosts
+list_hosts() {
+    echo -e "${GREEN}Environment: $ENV_NAME${NC}"
+    echo -e "Jumpbox: $JUMPBOX:$JUMPBOX_PORT"
+    echo ""
+    echo "Linux hosts (SSH):"
+    for name in "${!HOSTS[@]}"; do
+        if [[ "${HOST_OS[$name]}" != "windows" ]]; then
+            echo -e "  ${GREEN}$name${NC}: ${HOSTS[$name]}"
+        fi
+    done
+    echo ""
+    echo "Windows hosts (WinRM):"
+    for name in "${!HOSTS[@]}"; do
+        if [[ "${HOST_OS[$name]}" == "windows" ]]; then
+            echo -e "  ${YELLOW}$name${NC}: ${HOSTS[$name]} (port: ${WINRM_PORTS[$name]:-5985})"
+        fi
+    done
+    echo ""
+    echo "Credentials:"
+    echo "  Jumpbox: $JUMP_USER (env: $JUMP_PASS_ENV)"
+    echo "  Linux:   $LINUX_USER (env: $LINUX_PASS_ENV)"
+    echo "  Windows: $WIN_USER (env: $WIN_PASS_ENV)"
+}
+
+# Show help
+show_help() {
+    echo "Usage: $0 [OPTIONS] [HOST] [COMMAND]"
+    echo ""
+    echo "Options:"
+    echo "  -l, --list              List all hosts"
+    echo "  -j, --jump [CMD]        Connect to jumpbox"
+    echo "  -t, --tunnel HOST       Create WinRM tunnel to Windows host"
+    echo "  -w, --winrm HOST CMD    Execute command on Windows via WinRM"
+    echo "  -h, --help              Show this help"
+    echo ""
+    echo "Examples:"
+    echo "  $0 --list               # List hosts"
+    echo "  $0 web1                 # SSH to web1"
+    echo "  $0 web1 'hostname'      # Run command on web1"
+    echo "  $0 --tunnel db1         # WinRM tunnel to db1"
+    echo "  $0 --winrm db1 'hostname'  # Run on Windows"
+}
+
+# Check requirements
+check_requirements() {
+    if ! command -v sshpass &> /dev/null; then
+        echo -e "${RED}ERROR: sshpass not installed${NC}"
+        echo "Install: sudo apt-get install sshpass"
+        exit 1
+    fi
+}
+
+# Main
+main() {
+    check_requirements
+
+    case "${1:-}" in
+        -h|--help)
+            show_help
+            ;;
+        -l|--list)
+            list_hosts
+            ;;
+        -j|--jump)
+            shift
+            ssh_jump "$@"
+            ;;
+        -t|--tunnel)
+            shift
+            local HOST="$1"
+            if [[ -z "${HOSTS[$HOST]:-}" ]]; then
+                echo -e "${RED}Unknown host: $HOST${NC}"
+                exit 1
+            fi
+            if [[ "${HOST_OS[$HOST]}" != "windows" ]]; then
+                echo -e "${RED}$HOST is not a Windows host${NC}"
+                exit 1
+            fi
+            winrm_tunnel "$HOST"
+            ;;
+        -w|--winrm)
+            shift
+            local HOST="$1"
+            shift
+            if [[ -z "${HOSTS[$HOST]:-}" ]]; then
+                echo -e "${RED}Unknown host: $HOST${NC}"
+                exit 1
+            fi
+            winrm_exec "$HOST" "$@"
+            ;;
+        "")
+            show_help
+            list_hosts
+            ;;
+        *)
+            local HOST="$1"
+            shift
+
+            if [[ -z "${HOSTS[$HOST]:-}" ]]; then
+                echo -e "${RED}Unknown host: $HOST${NC}"
+                echo "Available: ${!HOSTS[*]}"
+                exit 1
+            fi
+
+            if [[ "${HOST_OS[$HOST]}" == "windows" ]]; then
+                if [[ -n "$*" ]]; then
+                    winrm_exec "$HOST" "$@"
+                else
+                    echo -e "${YELLOW}Windows host - creating WinRM tunnel${NC}"
+                    winrm_tunnel "$HOST"
+                fi
+            else
+                ssh_linux "${HOSTS[$HOST]}" "$@"
+            fi
+            ;;
+    esac
+}
+
+main "$@"
+'''
+
+    return script
+
+
+def generate_skill_md(config):
+    """Generate Copilot skill markdown."""
+    env_name = config["name"]
+    jumpbox = config["jumpbox"]
+    auth = config.get("auth", {})
+
+    jumpbox_auth = auth.get("jumpbox", {})
+    linux_auth = auth.get("linux", {})
+    windows_auth = auth.get("windows", {})
+
+    jump_pass_env = jumpbox_auth.get("password_env", f"{env_name.upper()}_JUMP_PASS")
+    linux_pass_env = linux_auth.get("password_env", f"{env_name.upper()}_SSH_PASS")
+    win_pass_env = windows_auth.get("password_env", f"{env_name.upper()}_WINRM_PASS")
+
+    md = f'''# {env_name.upper()} Environment
+
+**Description:** {config.get('description', '')}
+**Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M')}
+
+## Quick Start
+
+```bash
+# Set credentials
+export {jump_pass_env}="<jumpbox-password>"
+export {linux_pass_env}="<linux-password>"
+export {win_pass_env}="<windows-password>"
+
+# List hosts
+./generated/{env_name} --list
+
+# Connect to Linux host
+./generated/{env_name} <hostname>
+
+# Execute command on Linux
+./generated/{env_name} <hostname> "command"
+
+# WinRM tunnel to Windows
+./generated/{env_name} --tunnel <hostname>
+
+# Execute on Windows
+./generated/{env_name} --winrm <hostname> "command"
+```
+
+## Topology
+
+```
+You ──> [{jumpbox['ip']}] Jumpbox (SSH:{jumpbox.get('port', 22)})
+'''
+
+    linux_hosts = [h for h in config["hosts"] if h.get("os") != "windows"]
+    windows_hosts = [h for h in config["hosts"] if h.get("os") == "windows"]
+
+    if linux_hosts:
+        md += "        │\n        ├── Linux (SSH)\n"
+        for h in linux_hosts:
+            services = ", ".join(h.get("services", []))
+            md += f"        │   └── [{h['ip']}] {h['name']} - {h.get('role', '')}"
+            if services:
+                md += f" ({services})"
+            md += "\n"
+
+    if windows_hosts:
+        md += "        │\n        └── Windows (WinRM)\n"
+        for h in windows_hosts:
+            services = ", ".join(h.get("services", []))
+            md += f"            └── [{h['ip']}] {h['name']} - {h.get('role', '')}"
+            if services:
+                md += f" ({services})"
+            md += "\n"
+
+    md += "```\n\n"
+
+    # Credentials
+    md += "## Credentials\n\n"
+    md += f"| System | User | Password Env |\n"
+    md += f"|--------|------|-------------|\n"
+    md += f"| Jumpbox | `{jumpbox_auth.get('user', 'admin')}` | `{jump_pass_env}` |\n"
+    md += f"| Linux (SSH) | `{linux_auth.get('user', 'admin')}` | `{linux_pass_env}` |\n"
+    md += f"| Windows (WinRM) | `{windows_auth.get('user', 'Administrator')}` | `{win_pass_env}` |\n\n"
+
+    # Hosts table
+    md += "## Hosts\n\n"
+    md += "| Name | IP | OS | Role | Services | Ports |\n"
+    md += "|------|----|----|------|----------|-------|\n"
+
+    for h in config["hosts"]:
+        services = ", ".join(h.get("services", []))
+        ports = ", ".join(map(str, h.get("ports", [])))
+        md += f"| {h['name']} | {h['ip']} | {h['os']} | {h.get('role', '')} | {services} | {ports} |\n"
+
+    # Commands
+    md += "\n## Common Commands\n\n"
+
+    if linux_hosts:
+        md += "### Linux\n\n```bash\n"
+        md += f"# Service status\n./{env_name} <host> 'systemctl status <service>'\n\n"
+        md += f"# Logs\n./{env_name} <host> 'journalctl -u <service> -n 100'\n\n"
+        md += f"# Resources\n./{env_name} <host> 'df -h && free -h'\n\n"
+        md += f"# Processes\n./{env_name} <host> 'ps aux --sort=-%cpu | head -20'\n"
+        md += "```\n\n"
+
+    if windows_hosts:
+        md += "### Windows\n\n```powershell\n"
+        md += "# Service status\nGet-Service <name>\n\n"
+        md += "# Event logs\nGet-EventLog -LogName Application -Newest 50\n\n"
+        md += "# Disk space\nGet-PSDrive -PSProvider FileSystem\n\n"
+        md += "# Processes\nGet-Process | Sort-Object CPU -Descending | Select-Object -First 20\n"
+        md += "```\n"
+
+    md += f"\n---\n*Generated for: {env_name}*\n"
+
+    return md
+
+
+def generate_all(config_path):
+    """Generate all files from config."""
+    with open(config_path) as f:
+        config = json.load(f)
+
+    env_name = config["name"]
+    OUTPUT_DIR.mkdir(exist_ok=True)
+
+    files = []
+
+    # Main wrapper
+    wrapper = generate_wrapper_script(config)
+    wrapper_path = OUTPUT_DIR / env_name
+    wrapper_path.write_text(wrapper)
+    wrapper_path.chmod(0o755)
+    files.append(("Wrapper", wrapper_path))
+
+    # Skill MD
+    skill = generate_skill_md(config)
+    skill_path = OUTPUT_DIR / f"{env_name}.SKILL.md"
+    skill_path.write_text(skill)
+    files.append(("Copilot Skill", skill_path))
+
+    # Config copy
+    config_copy = OUTPUT_DIR / f"{env_name}.json"
+    config_copy.write_text(json.dumps(config, indent=2))
+    files.append(("Config", config_copy))
+
+    # Print summary
+    auth = config.get("auth", {})
+    jump_pass_env = auth.get("jumpbox", {}).get("password_env", f"{env_name.upper()}_JUMP_PASS")
+    linux_pass_env = auth.get("linux", {}).get("password_env", f"{env_name.upper()}_SSH_PASS")
+    win_pass_env = auth.get("windows", {}).get("password_env", f"{env_name.upper()}_WINRM_PASS")
+
+    print(f"\n{'='*50}")
+    print(f"Generated: {env_name}")
+    print(f"{'='*50}\n")
+
+    for name, path in files:
+        print(f"  {name:15} -> {path.name}")
+
+    print(f"\n{'='*50}")
+    print("Usage:\n")
+    print(f"  export {jump_pass_env}='<jumpbox-pass>'")
+    print(f"  export {linux_pass_env}='<linux-pass>'")
+    print(f"  export {win_pass_env}='<windows-pass>'")
+    print(f"\n  ./generated/{env_name} --list")
+    print(f"  ./generated/{env_name} <host>")
+    print(f"  ./generated/{env_name} <host> 'command'")
+    print(f"  ./generated/{env_name} --tunnel <windows-host>")
+    print(f"{'='*50}\n")
+
+
+def init_template():
+    """Create example config."""
+    template = {
+        "name": "myenv",
+        "description": "My environment",
+        "jumpbox": {
+            "ip": "10.0.0.1",
+            "port": 22
+        },
+        "auth": {
+            "jumpbox": {
+                "user": "jumpuser",
+                "password_env": "MYENV_JUMP_PASS"
+            },
+            "linux": {
+                "user": "admin",
+                "password_env": "MYENV_SSH_PASS"
+            },
+            "windows": {
+                "user": "DOMAIN\\\\Administrator",
+                "password_env": "MYENV_WINRM_PASS"
+            }
+        },
+        "hosts": [
+            {
+                "name": "web1",
+                "ip": "10.0.1.10",
+                "os": "linux",
+                "role": "webserver",
+                "services": ["nginx"]
+            },
+            {
+                "name": "db1",
+                "ip": "10.0.1.20",
+                "os": "windows",
+                "role": "database",
+                "services": ["mssql"],
+                "winrm_port": 5985
+            }
+        ]
+    }
+
+    path = SCRIPT_DIR / "template-env.json"
+    path.write_text(json.dumps(template, indent=2))
+    print(f"Template: {path}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Environment generator v3")
+    parser.add_argument("config", nargs="?", help="Config JSON")
+    parser.add_argument("--init", action="store_true", help="Create template")
+
+    args = parser.parse_args()
+
+    if args.init:
+        init_template()
+    elif args.config:
+        generate_all(args.config)
+    else:
+        parser.print_help()
