@@ -233,9 +233,9 @@ try:
     s = winrm.Session('http://localhost:$LOCAL_PORT/wsman',
                       auth=('$WIN_USER', os.environ.get('_WINPASS', '')), transport='ntlm')
     r = s.run_cmd('$CMD')
-    print(r.std_out.decode('utf-8', errors='ignore'))
+    print(r.std_out.decode('utf-8', errors='ignore').replace('\\r', ''))
     if r.std_err:
-        print(r.std_err.decode('utf-8', errors='ignore'), file=sys.stderr)
+        print(r.std_err.decode('utf-8', errors='ignore').replace('\\r', ''), file=sys.stderr)
     sys.exit(r.status_code)
 except Exception as e:
     print(f'WinRM error: {e}', file=sys.stderr)
