@@ -105,8 +105,10 @@ NC='\\033[0m'
 
 # Get Jumpbox password
 get_jump_pass() {
-    if [[ -n "${!JUMP_PASS_ENV:-}" ]]; then
-        echo "${!JUMP_PASS_ENV}"
+    local pass_value
+    pass_value=$(printenv "$JUMP_PASS_ENV" 2>/dev/null || true)
+    if [[ -n "$pass_value" ]]; then
+        echo "$pass_value"
     else
         read -sp "[$ENV_NAME] Jumpbox password for $JUMP_USER: " PASS >&2
         echo "" >&2
@@ -116,8 +118,10 @@ get_jump_pass() {
 
 # Get Linux password
 get_linux_pass() {
-    if [[ -n "${!LINUX_PASS_ENV:-}" ]]; then
-        echo "${!LINUX_PASS_ENV}"
+    local pass_value
+    pass_value=$(printenv "$LINUX_PASS_ENV" 2>/dev/null || true)
+    if [[ -n "$pass_value" ]]; then
+        echo "$pass_value"
     else
         read -sp "[$ENV_NAME] Linux password for $LINUX_USER: " PASS >&2
         echo "" >&2
@@ -127,8 +131,10 @@ get_linux_pass() {
 
 # Get Windows password
 get_win_pass() {
-    if [[ -n "${!WIN_PASS_ENV:-}" ]]; then
-        echo "${!WIN_PASS_ENV}"
+    local pass_value
+    pass_value=$(printenv "$WIN_PASS_ENV" 2>/dev/null || true)
+    if [[ -n "$pass_value" ]]; then
+        echo "$pass_value"
     else
         read -sp "[$ENV_NAME] Windows password for $WIN_USER: " PASS >&2
         echo "" >&2

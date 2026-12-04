@@ -1,0 +1,326 @@
+#!/bin/bash
+# Auto-generated wrapper for: prod-eu
+# Generated: 2026-12-04T22:42:35.719221
+#
+# Usage:
+#   export PROD_EU_JUMP_PASS="jumpbox-password"
+#   export PROD_EU_SSH_PASS="linux-password"
+#   export PROD_EU_WINRM_PASS="windows-password"
+#   ./prod-eu --list
+#   ./prod-eu <host>
+#   ./prod-eu <host> "command"
+
+set -o pipefail
+
+ENV_NAME="prod-eu"
+JUMPBOX="10.0.0.1"
+JUMPBOX_PORT="22"
+
+# Jumpbox credentials
+JUMP_USER="yourjumpuser"
+JUMP_PASS_ENV="PROD_EU_JUMP_PASS"
+
+# Linux (SSH) credentials
+LINUX_USER="admin"
+LINUX_PASS_ENV="PROD_EU_SSH_PASS"
+
+# Windows (WinRM) credentials
+WIN_USER="DOMAIN\Administrator"
+WIN_PASS_ENV="PROD_EU_WINRM_PASS"
+
+# Host definitions
+declare -A HOSTS
+declare -A HOST_OS
+HOSTS[web1]="10.0.1.10"
+HOST_OS[web1]="linux"
+HOSTS[web2]="10.0.1.11"
+HOST_OS[web2]="linux"
+HOSTS[app1]="10.0.1.20"
+HOST_OS[app1]="linux"
+HOSTS[db1]="10.0.1.30"
+HOST_OS[db1]="windows"
+HOSTS[dc1]="10.0.1.40"
+HOST_OS[dc1]="windows"
+
+declare -A WINRM_PORTS
+WINRM_PORTS[db1]="5985"
+WINRM_PORTS[dc1]="5985"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m'
+
+# Get Jumpbox password
+get_jump_pass() {
+    local pass_value
+    pass_value=$(printenv "$JUMP_PASS_ENV" 2>/dev/null || true)
+    if [[ -n "$pass_value" ]]; then
+        echo "$pass_value"
+    else
+        read -sp "[$ENV_NAME] Jumpbox password for $JUMP_USER: " PASS >&2
+        echo "" >&2
+        echo "$PASS"
+    fi
+}
+
+# Get Linux password
+get_linux_pass() {
+    local pass_value
+    pass_value=$(printenv "$LINUX_PASS_ENV" 2>/dev/null || true)
+    if [[ -n "$pass_value" ]]; then
+        echo "$pass_value"
+    else
+        read -sp "[$ENV_NAME] Linux password for $LINUX_USER: " PASS >&2
+        echo "" >&2
+        echo "$PASS"
+    fi
+}
+
+# Get Windows password
+get_win_pass() {
+    local pass_value
+    pass_value=$(printenv "$WIN_PASS_ENV" 2>/dev/null || true)
+    if [[ -n "$pass_value" ]]; then
+        echo "$pass_value"
+    else
+        read -sp "[$ENV_NAME] Windows password for $WIN_USER: " PASS >&2
+        echo "" >&2
+        echo "$PASS"
+    fi
+}
+
+# SSH to Linux host (through jumpbox)
+ssh_linux() {
+    local HOST_IP="$1"
+    shift
+    local CMD="$*"
+
+    local JUMP_PASS=$(get_jump_pass)
+    local LINUX_PASS=$(get_linux_pass)
+    local SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=30"
+    local PROXY_CMD="sshpass -p '$JUMP_PASS' ssh $SSH_OPTS -p $JUMPBOX_PORT -W $HOST_IP:22 $JUMP_USER@$JUMPBOX"
+
+    if [[ -z "$CMD" ]]; then
+        # Interactive session
+        sshpass -p "$LINUX_PASS" ssh $SSH_OPTS -t -t -o "ProxyCommand=$PROXY_CMD" $LINUX_USER@$HOST_IP
+    else
+        # Execute command
+        sshpass -p "$LINUX_PASS" ssh $SSH_OPTS -o "ProxyCommand=$PROXY_CMD" $LINUX_USER@$HOST_IP "$CMD"
+    fi
+}
+
+# SSH to jumpbox directly
+ssh_jump() {
+    local CMD="$*"
+    local PASS=$(get_jump_pass)
+    local SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+
+    if [[ -z "$CMD" ]]; then
+        sshpass -p "$PASS" ssh $SSH_OPTS -t -t -p $JUMPBOX_PORT $JUMP_USER@$JUMPBOX
+    else
+        sshpass -p "$PASS" ssh $SSH_OPTS -p $JUMPBOX_PORT $JUMP_USER@$JUMPBOX "$CMD"
+    fi
+}
+
+# Create WinRM tunnel for Windows host
+winrm_tunnel() {
+    local HOST="$1"
+    local HOST_IP="${HOSTS[$HOST]}"
+    local WINRM_PORT="${WINRM_PORTS[$HOST]:-5985}"
+    local LOCAL_PORT="${2:-$WINRM_PORT}"
+
+    local PASS=$(get_jump_pass)
+    local SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+
+    echo -e "${GREEN}[WinRM Tunnel]${NC} $HOST ($HOST_IP)"
+    echo -e "  Local:  localhost:$LOCAL_PORT"
+    echo -e "  Remote: $HOST_IP:$WINRM_PORT"
+    echo ""
+    echo -e "${YELLOW}Connect with:${NC}"
+    echo "  PowerShell:"
+    echo "    \$cred = Get-Credential  # user: $WIN_USER"
+    echo "    Enter-PSSession -ComputerName localhost -Port $LOCAL_PORT -Credential \$cred"
+    echo ""
+    echo "  Evil-WinRM:"
+    echo "    evil-winrm -i localhost -P $LOCAL_PORT -u '$WIN_USER' -p '<password>'"
+    echo ""
+    echo "  Python (pywinrm):"
+    echo "    import winrm"
+    echo "    s = winrm.Session('http://localhost:$LOCAL_PORT/wsman',"
+    echo "                      auth=('$WIN_USER', '<password>'), transport='ntlm')"
+    echo "    r = s.run_cmd('hostname')"
+    echo ""
+    echo -e "${GREEN}Tunnel active. Press Ctrl+C to close.${NC}"
+    echo ""
+
+    sshpass -p "$PASS" ssh $SSH_OPTS -N -L $LOCAL_PORT:$HOST_IP:$WINRM_PORT -p $JUMPBOX_PORT $JUMP_USER@$JUMPBOX
+}
+
+# Execute command on Windows via WinRM (requires pywinrm)
+winrm_exec() {
+    local HOST="$1"
+    shift
+    local CMD="$*"
+    local HOST_IP="${HOSTS[$HOST]}"
+    local WINRM_PORT="${WINRM_PORTS[$HOST]:-5985}"
+    local LOCAL_PORT=$((WINRM_PORT + RANDOM % 1000))
+
+    # Start tunnel in background
+    local JUMP_PASS=$(get_jump_pass)
+    local SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+
+    sshpass -p "$JUMP_PASS" ssh $SSH_OPTS -f -N -L $LOCAL_PORT:$HOST_IP:$WINRM_PORT -p $JUMPBOX_PORT $JUMP_USER@$JUMPBOX
+    local TUNNEL_PID=$!
+
+    sleep 2
+
+    # Execute via pywinrm
+    export _WINPASS=$(get_win_pass)
+
+    python3 << PYEOF
+import winrm
+import sys
+import os
+
+try:
+    s = winrm.Session('http://localhost:$LOCAL_PORT/wsman',
+                      auth=('$WIN_USER', os.environ.get('_WINPASS', '')), transport='ntlm')
+    r = s.run_cmd('$CMD')
+    print(r.std_out.decode('utf-8', errors='ignore').replace('\r', ''))
+    if r.std_err:
+        print(r.std_err.decode('utf-8', errors='ignore').replace('\r', ''), file=sys.stderr)
+    sys.exit(r.status_code)
+except Exception as e:
+    print(f'WinRM error: {e}', file=sys.stderr)
+    sys.exit(1)
+PYEOF
+    local EXIT_CODE=$?
+
+    # Cleanup tunnel
+    pkill -f "ssh.*-L $LOCAL_PORT:$HOST_IP" 2>/dev/null
+
+    return $EXIT_CODE
+}
+
+# List all hosts
+list_hosts() {
+    echo -e "${GREEN}Environment: $ENV_NAME${NC}"
+    echo -e "Jumpbox: $JUMPBOX:$JUMPBOX_PORT"
+    echo ""
+    echo "Linux hosts (SSH):"
+    for name in "${!HOSTS[@]}"; do
+        if [[ "${HOST_OS[$name]}" != "windows" ]]; then
+            echo -e "  ${GREEN}$name${NC}: ${HOSTS[$name]}"
+        fi
+    done
+    echo ""
+    echo "Windows hosts (WinRM):"
+    for name in "${!HOSTS[@]}"; do
+        if [[ "${HOST_OS[$name]}" == "windows" ]]; then
+            echo -e "  ${YELLOW}$name${NC}: ${HOSTS[$name]} (port: ${WINRM_PORTS[$name]:-5985})"
+        fi
+    done
+    echo ""
+    echo "Credentials:"
+    echo "  Jumpbox: $JUMP_USER (env: $JUMP_PASS_ENV)"
+    echo "  Linux:   $LINUX_USER (env: $LINUX_PASS_ENV)"
+    echo "  Windows: $WIN_USER (env: $WIN_PASS_ENV)"
+}
+
+# Show help
+show_help() {
+    echo "Usage: $0 [OPTIONS] [HOST] [COMMAND]"
+    echo ""
+    echo "Options:"
+    echo "  -l, --list              List all hosts"
+    echo "  -j, --jump [CMD]        Connect to jumpbox"
+    echo "  -t, --tunnel HOST       Create WinRM tunnel to Windows host"
+    echo "  -w, --winrm HOST CMD    Execute command on Windows via WinRM"
+    echo "  -h, --help              Show this help"
+    echo ""
+    echo "Examples:"
+    echo "  $0 --list               # List hosts"
+    echo "  $0 web1                 # SSH to web1"
+    echo "  $0 web1 'hostname'      # Run command on web1"
+    echo "  $0 --tunnel db1         # WinRM tunnel to db1"
+    echo "  $0 --winrm db1 'hostname'  # Run on Windows"
+}
+
+# Check requirements
+check_requirements() {
+    if ! command -v sshpass &> /dev/null; then
+        echo -e "${RED}ERROR: sshpass not installed${NC}"
+        echo "Install: sudo apt-get install sshpass"
+        exit 1
+    fi
+}
+
+# Main
+main() {
+    check_requirements
+
+    case "${1:-}" in
+        -h|--help)
+            show_help
+            ;;
+        -l|--list)
+            list_hosts
+            ;;
+        -j|--jump)
+            shift
+            ssh_jump "$@"
+            ;;
+        -t|--tunnel)
+            shift
+            local HOST="$1"
+            if [[ -z "${HOSTS[$HOST]:-}" ]]; then
+                echo -e "${RED}Unknown host: $HOST${NC}"
+                exit 1
+            fi
+            if [[ "${HOST_OS[$HOST]}" != "windows" ]]; then
+                echo -e "${RED}$HOST is not a Windows host${NC}"
+                exit 1
+            fi
+            winrm_tunnel "$HOST"
+            ;;
+        -w|--winrm)
+            shift
+            local HOST="$1"
+            shift
+            if [[ -z "${HOSTS[$HOST]:-}" ]]; then
+                echo -e "${RED}Unknown host: $HOST${NC}"
+                exit 1
+            fi
+            winrm_exec "$HOST" "$@"
+            ;;
+        "")
+            show_help
+            list_hosts
+            ;;
+        *)
+            local HOST="$1"
+            shift
+
+            if [[ -z "${HOSTS[$HOST]:-}" ]]; then
+                echo -e "${RED}Unknown host: $HOST${NC}"
+                echo "Available: ${!HOSTS[*]}"
+                exit 1
+            fi
+
+            if [[ "${HOST_OS[$HOST]}" == "windows" ]]; then
+                if [[ -n "$*" ]]; then
+                    winrm_exec "$HOST" "$@"
+                else
+                    echo -e "${YELLOW}Windows host - creating WinRM tunnel${NC}"
+                    winrm_tunnel "$HOST"
+                fi
+            else
+                ssh_linux "${HOSTS[$HOST]}" "$@"
+            fi
+            ;;
+    esac
+}
+
+main "$@"
